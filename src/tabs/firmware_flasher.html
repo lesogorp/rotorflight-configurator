@@ -45,8 +45,23 @@
                         </label>
                         <span class="description" i18n="firmwareFlasherFullChipEraseDescription"></span>
                     </div>
+
+                </div>
+                <hr class="firmware-helper-divider" />
+                <div class="field firmware-helper-status">
+                    <span class="dfu-statuses">
+                        <span class="dfu-driver-status unknown">DFU Driver: Checking...</span>
+                        <span class="footer-separator">|</span>
+                        <span class="dfu-device-status unknown">DFU Device: Not Detected</span>
+                    </span>
+                    <span class="dfu-actions">
+                        <a href="#" class="install-dfu-driver">Install</a>
+                        <span class="footer-separator">|</span>
+                        <a href="#" class="refresh-dfu-status">Refresh</a>
+                    </span>
                 </div>
             </div>
+
         </div>
         <div class="clear-both"></div>
         <div class="git_info">
@@ -119,10 +134,13 @@
         </div>
             
     </div>
+
+    
     <div class="content_toolbar">
         <div class="info"><a name="progressbar"></a>
             <progress class="progress" value="0" min="0" max="100"></progress>
             <span class="progressLabel"></span>
+            
         </div>
         <div class="btn">
             <a class="exit_dfu disabled" href="#" i18n="firmwareFlasherExitDfu"></a>

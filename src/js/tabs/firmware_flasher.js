@@ -5,7 +5,17 @@ import * as config from '@/js/config.js';
 import { readTextFile, writeTextFile } from '@/js/filesystem.js';
 import * as github from '@/js/GitHubApi.js';
 import { ReleaseChecker } from '@/js/release_checker.js';
+import { MSPConnectorImpl } from '@/js/msp/MSPConnector.js';
 import { manufacturers } from "@/js/manufacturers.js";
+import {
+    checkSTM32DFUDriverInstalled,
+    checkSTM32DFUDevicePresent,
+    getSTM32DFUDriverLicenseText,
+    installSTM32DFUDriver,
+} from '@/js/utils/stm32DfuDriver.js';
+function supportsDfuHelperStatus() {
+    return GUI.operating_system === 'Windows';
+}
 
 async function getCachedUnifiedTargets() {
   const { unifiedSourceCache } = await new Promise((resolve) => chrome.storage.local.get("unifiedSourceCache", resolve));
@@ -777,7 +787,132 @@ tab.initialize = function (callback) {
             // ensure default build type is selected
             buildType_e.val(result.selected_build_type || 0).trigger('change');
         });
+        
+        async function refreshDfuHelperStatus() {
+            if (!supportsDfuHelperStatus()) {
+                return;
+            }
 
+            clearTimeout(self.dfuHelperStatusRefreshTimer);
+            self.dfuHelperStatusRefreshTimer = undefined;
+
+            const driverElement = $('.dfu-driver-status');
+            const deviceElement = $('.dfu-device-status');
+            const installButton = $('.install-dfu-driver');
+
+            driverElement
+                .removeClass('unknown ok warning error')
+                .addClass('unknown')
+                .text('DFU Driver: Checking...');
+
+            deviceElement
+                .removeClass('unknown ok warning error')
+                .addClass('unknown')
+                .text('DFU Device: Checking...');
+
+           try {
+                const driverStatus = await checkSTM32DFUDriverInstalled();
+                const deviceStatus = await checkSTM32DFUDevicePresent();
+
+                driverElement
+                    .removeClass('unknown ok warning error')
+                    .addClass(driverStatus.installed ? 'ok' : 'error')
+                    .text(`DFU Driver: ${driverStatus.installed ? 'Installed' : 'Not Installed'}`);
+
+                installButton.toggleClass('disabled', driverStatus.installed);
+
+                deviceElement
+                    .removeClass('unknown ok warning error')
+                    .addClass(deviceStatus.present ? 'ok' : 'warning')
+                    .text(`DFU Device: ${deviceStatus.present ? 'Detected' : 'Not Detected'}`);
+            } catch (err) {
+                console.log('Failed to refresh DFU helper status', err);
+
+                driverElement
+                    .removeClass('unknown ok warning error')
+                    .addClass('error')
+                    .text('DFU Driver: Status check failed');
+
+                deviceElement
+                    .removeClass('unknown ok warning error')
+                    .addClass('error')
+                    .text('DFU Device: Status check failed');
+            }
+        }
+
+        function scheduleDfuHelperStatusRefresh() {
+            if (!supportsDfuHelperStatus()) {
+                return;
+            }
+
+            clearTimeout(self.dfuHelperStatusRefreshTimer);
+            self.dfuHelperStatusRefreshTimer = setTimeout(() => {
+                refreshDfuHelperStatus();
+            }, 500);
+        }
+
+        function bindDfuHelperStatusRefreshOnUsbChanges() {
+            if (!supportsDfuHelperStatus()) {
+                return;
+            }
+
+            const usbChangeHandler = () => {
+                scheduleDfuHelperStatusRefresh();
+            };
+
+            if (chrome.usb?.onDeviceAdded?.addListener) {
+                chrome.usb.onDeviceAdded.addListener(usbChangeHandler);
+            }
+
+            if (chrome.usb?.onDeviceRemoved?.addListener) {
+                chrome.usb.onDeviceRemoved.addListener(usbChangeHandler);
+            }
+
+            self.dfuHelperUsbChangeHandler = usbChangeHandler;
+        }
+
+        async function installDfuDriver() {
+            if (!supportsDfuHelperStatus()) {
+                return;
+            }
+
+            const installButton = $('.install-dfu-driver');
+            const driverElement = $('.dfu-driver-status');
+            const licenseText = getSTM32DFUDriverLicenseText();
+            const confirmed = window.confirm(
+                'Install the STM32 WinUSB driver?\n\n' +
+                    'This will request Windows administrator permission. Select OK only if you accept the license below.\n\n' +
+                    licenseText
+            );
+
+            if (!confirmed) {
+                return;
+            }
+
+            installButton.addClass('disabled').text('Installing...');
+            driverElement
+                .removeClass('unknown ok warning error')
+                .addClass('unknown')
+                .text('DFU Driver: Installing...');
+
+            const result = await installSTM32DFUDriver();
+
+            if (result.installed) {
+                driverElement
+                    .removeClass('unknown ok warning error')
+                    .addClass('ok')
+                    .text('DFU Driver: Installed');
+            } else {
+                driverElement
+                    .removeClass('unknown ok warning error')
+                    .addClass('error')
+                    .text('DFU Driver: Install failed');
+                GUI.log(`STM32 WinUSB driver install failed: ${result.message}`);
+            }
+
+            installButton.text('Install');
+            await refreshDfuHelperStatus();
+        }
         // UI Hooks
         $('a.load_file').on('click', async function () {
             self.enableFlashing(false);
@@ -826,7 +961,27 @@ tab.initialize = function (callback) {
                 }
             }
         });
+        const dfuHelperStatusSupported = supportsDfuHelperStatus();
+        $('.firmware-helper-status, .firmware-helper-divider').toggleClass('supported', dfuHelperStatusSupported);
 
+        if (dfuHelperStatusSupported) {
+            bindDfuHelperStatusRefreshOnUsbChanges();
+
+            $('a.refresh-dfu-status').on('click', async function (e) {
+                e.preventDefault();
+                await refreshDfuHelperStatus();
+            });
+
+            $('a.install-dfu-driver').on('click', async function (e) {
+                e.preventDefault();
+
+                if ($(this).hasClass('disabled')) {
+                    return;
+                }
+
+                await installDfuDriver();
+            });
+        }
         /**
          * Lock / Unlock the firmware download button according to the firmware selection dropdown.
          */
@@ -896,34 +1051,130 @@ tab.initialize = function (callback) {
         });
 
         const exitDfuElement = $('a.exit_dfu');
-        exitDfuElement.click(function () {
-            if (!$(this).hasClass('disabled')) {
-                if (!GUI.connect_lock) { // button disabled while flashing is in progress
-                    try {
-                        STM32DFU.connect(usbDevices, self.parsed_hex, { exitDfu: true });
-                    } catch (e) {
-                        console.log(`Exiting DFU failed: ${e.message}`);
-                    }
+        const detectBoardElement = $('a.detect-board');
+        const dfuButtonModes = {
+            ENTER: 'enter',
+            EXIT: 'exit',
+            UNAVAILABLE: 'unavailable',
+        };
+        let dfuButtonMode = dfuButtonModes.UNAVAILABLE;
+        const mspConnector = new MSPConnectorImpl();
+
+        function getSelectedPortData() {
+            return $('option:selected', portPickerElement).data() || {};
+        }
+
+        function getSelectedSerialPortName() {
+            const selectedPortData = getSelectedPortData();
+            return selectedPortData.isManual ? $('#port-override').val() : String(portPickerElement.val());
+        }
+
+        function selectedSerialPortCanEnterDfu() {
+            const selectedPortData = getSelectedPortData();
+            const selectedPort = getSelectedSerialPortName();
+            return selectedPort !== '0'
+                && selectedPort !== ''
+                && !selectedPortData.isDFU
+                && !selectedPortData.isVirtual;
+        }
+
+        function updateDfuButtonState() {
+            const selectedPortData = getSelectedPortData();
+            const dfuDetected = PortHandler.dfu_available || selectedPortData.isDFU;
+            let messageKey;
+
+            if (GUI.connect_lock) {
+                exitDfuElement.addClass('disabled');
+                return;
+            }
+
+            if (dfuDetected) {
+                dfuButtonMode = dfuButtonModes.EXIT;
+                messageKey = 'firmwareFlasherExitDfu';
+                exitDfuElement.removeClass('disabled');
+            } else if (selectedSerialPortCanEnterDfu()) {
+                dfuButtonMode = dfuButtonModes.ENTER;
+                messageKey = 'firmwareFlasherEnterDfu';
+                exitDfuElement.removeClass('disabled');
+            } else {
+                dfuButtonMode = dfuButtonModes.UNAVAILABLE;
+                messageKey = 'firmwareFlasherEnterDfu';
+                exitDfuElement.addClass('disabled');
+            }
+
+            exitDfuElement.text(i18n.getMessage(messageKey));
+        }
+
+        function disconnectAfterEnterDfu() {
+            setTimeout(function () {
+                serial.disconnect(function () {
+                    MSP.clearListeners();
+                    MSP.disconnect_cleanup();
+                    GUI.connect_lock = false;
+                    updateDfuButtonState();
+                });
+            }, 100);
+        }
+
+        function enterDfuMode() {
+            const port = getSelectedSerialPortName();
+            const baud = getIntegerValue('select#baud') ?? 115200;
+            const rebootType = globalThis.mspHelper?.REBOOT_TYPES?.BOOTLOADER ?? 1;
+
+            GUI.connect_lock = true;
+            updateDfuButtonState();
+            mspConnector.connect(
+                port,
+                baud,
+                function () {
+                    MSP.send_message(
+                        MSPCodes.MSP_SET_REBOOT,
+                        [rebootType],
+                        disconnectAfterEnterDfu,
+                        false
+                    );
+                },
+                function () {
+                    GUI.connect_lock = false;
+                    updateDfuButtonState();
+                },
+                function () {
+                    GUI.connect_lock = false;
+                    updateDfuButtonState();
                 }
+            );
+        }
+
+        exitDfuElement.click(function () {
+            if ($(this).hasClass('disabled') || GUI.connect_lock) {
+                return;
+            }
+
+            if (dfuButtonMode === dfuButtonModes.EXIT) {
+                try {
+                    STM32DFU.connect(usbDevices, self.parsed_hex, { exitDfu: true });
+                } catch (e) {
+                    console.log(`Exiting DFU failed: ${e.message}`);
+                }
+            } else if (dfuButtonMode === dfuButtonModes.ENTER) {
+                enterDfuMode();
             }
         });
-
-        const detectBoardElement = $('a.detect-board');
 
         // Notably, the portPickerElement "change" will be triggered repeatedly as it is setup on a timer in the port_handler
         portPickerElement.on("change", function () {
             if (!GUI.connect_lock) {
                 if ($('option:selected', this).data().isDFU) {
-                    exitDfuElement.removeClass('disabled');
                     detectBoardElement.toggleClass('disabled', true); // can't detect board in DFU mode.
                 } else {
                     $("a.load_remote_file").removeClass('disabled');
                     $("a.load_file").removeClass('disabled');
                     detectBoardElement.toggleClass('disabled', false);
-                    exitDfuElement.addClass('disabled');
                 }
+                updateDfuButtonState();
             }
         });
+        updateDfuButtonState();
 
         let board_auto_detect = (function() {
             let targetAvailable = false;
@@ -1102,7 +1353,9 @@ tab.initialize = function (callback) {
         });
 
         self.flashingMessage(i18n.getMessage('firmwareFlasherLoadFirmwareFile'), self.FLASH_MESSAGE_TYPES.NEUTRAL);
-
+        if (dfuHelperStatusSupported) {
+            refreshDfuHelperStatus();
+        }
         // Update Firmware button at top
         $('div#flashbutton a.flash_state').addClass('active');
         $('div#flashbutton a.flash').addClass('active');
@@ -1115,6 +1368,21 @@ tab.initialize = function (callback) {
 tab.cleanup = function (callback) {
     PortHandler.flush_callbacks();
     FirmwareCache.unload();
+
+    clearTimeout(this.dfuHelperStatusRefreshTimer);
+    this.dfuHelperStatusRefreshTimer = undefined;
+
+    if (this.dfuHelperUsbChangeHandler) {
+        if (chrome.usb?.onDeviceAdded?.removeListener) {
+            chrome.usb.onDeviceAdded.removeListener(this.dfuHelperUsbChangeHandler);
+        }
+
+        if (chrome.usb?.onDeviceRemoved?.removeListener) {
+            chrome.usb.onDeviceRemoved.removeListener(this.dfuHelperUsbChangeHandler);
+        }
+
+        this.dfuHelperUsbChangeHandler = undefined;
+    }
 
     // unbind "global" events
     $(document).unbind('keypress');
