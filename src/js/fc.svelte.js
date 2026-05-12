@@ -67,6 +67,7 @@ class FlightController {
   SENSOR_CONFIG = $state();
   SENSOR_DATA = $state();
   SERIAL_CONFIG = $state();
+  SMARTFUEL_CONFIG = $state();
   SERVO_CONFIG = $state();
   SERVO_DATA = $state();
   SERVO_OVERRIDE = $state();
@@ -152,6 +153,13 @@ class FlightController {
       amperage:                   0,
       chargeLevel:                0,
       batteryProfile:             0,
+    };
+
+    this.SMARTFUEL_CONFIG = {
+      mode:                       0,
+      voltageDropRate:            10,
+      chargeDropRate:             50,
+      sagGain:                    40,
     };
 
     this.ANALOG = {
